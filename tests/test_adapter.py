@@ -417,6 +417,61 @@ async def test_future_timestamp_rejected() -> None:
 
 
 @pytest.mark.asyncio
+async def test_small_future_skew_accepted() -> None:
+    """Phone clocks drift: a timestamp 30s ahead is within the default 60s skew."""
+    fwd = FakeForwarder(status=202)
+    body, headers = valid_body(ts="1700000330")  # 30s in the future
+    client = await make_client(make_config(), fwd, clock=lambda: 1700000300.0)
+    try:
+        resp = await client.post("/", data=body, headers=headers)
+        assert resp.status == 202
+        assert len(fwd.calls) == 1
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_future_skew_boundary_and_config() -> None:
+    fwd = FakeForwarder(status=202)
+    client = await make_client(make_config(max_future_skew=10), fwd, clock=lambda: 1700000300.0)
+    try:
+        body, headers = valid_body(ts="1700000310")  # exactly at the limit
+        assert (await client.post("/", data=body, headers=headers)).status == 202
+        body, headers = valid_body(ts="1700000311")  # 1s past the limit
+        assert (await client.post("/", data=body, headers=headers)).status == 403
+        assert len(fwd.calls) == 1
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_large_future_skew_rejected() -> None:
+    fwd = FakeForwarder()
+    body, headers = valid_body(ts="1700000361")  # 61s ahead, past the 60s default
+    client = await make_client(make_config(), fwd, clock=lambda: 1700000300.0)
+    try:
+        resp = await client.post("/", data=body, headers=headers)
+        assert resp.status == 403
+        assert fwd.calls == []
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_small_future_skew_still_needs_valid_signature() -> None:
+    fwd = FakeForwarder()
+    body, headers = valid_body(ts="1700000330")
+    headers["X-Index-Signature"] = "sha256=" + "0" * 64
+    client = await make_client(make_config(), fwd, clock=lambda: 1700000300.0)
+    try:
+        resp = await client.post("/", data=body, headers=headers)
+        assert resp.status == 403
+        assert fwd.calls == []
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_non_numeric_timestamp_rejected() -> None:
     fwd = FakeForwarder()
     body, headers = valid_body(ts="1700000000.5")
@@ -479,6 +534,71 @@ async def test_unsigned_bearer_only_synthesizes_headers() -> None:
         assert delivery.startswith("unsigned-")
         assert payload["trigger"] == "single-click-hold"
         assert payload["isTest"] is False
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "auth",
+    [
+        f"bearer {BEARER_TOKEN}",
+        f"BEARER {BEARER_TOKEN}",
+        f"Bearer   {BEARER_TOKEN}",
+        f"  Bearer {BEARER_TOKEN}  ",
+        f"Bearer\t{BEARER_TOKEN}",
+    ],
+)
+async def test_unsigned_bearer_case_and_whitespace_accepted(auth: str) -> None:
+    fwd = FakeForwarder(status=202)
+    body = build_multipart_body({"transcription": "bearer casing", "recordedAt": "1700000000500"})
+    headers = {"Content-Type": f"multipart/form-data; boundary={BOUNDARY}", "Authorization": auth}
+    client = await make_client(make_config(bearer_token=BEARER_TOKEN), fwd, clock=lambda: 1700000300.0)
+    try:
+        resp = await client.post("/", data=body, headers=headers)
+        assert resp.status == 202
+        assert len(fwd.calls) == 1
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "auth",
+    [
+        "",
+        "Bearer",
+        "Bearer   ",
+        f"Basic {BEARER_TOKEN}",
+        f"Bearer{BEARER_TOKEN}",
+        f"Bearer {BEARER_TOKEN}x",
+        f"Bearer {BEARER_TOKEN} extra",
+        "Bearer w\u00e9rong",
+    ],
+)
+async def test_unsigned_bad_bearer_403(auth: str) -> None:
+    fwd = FakeForwarder()
+    body = build_multipart_body({"transcription": "bad bearer", "recordedAt": "1700000000500"})
+    headers = {"Content-Type": f"multipart/form-data; boundary={BOUNDARY}", "Authorization": auth}
+    client = await make_client(make_config(bearer_token=BEARER_TOKEN), fwd, clock=lambda: 1700000300.0)
+    try:
+        resp = await client.post("/", data=body, headers=headers)
+        assert resp.status == 403
+        assert fwd.calls == []
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_unsigned_bearer_rejected_when_no_token_configured() -> None:
+    fwd = FakeForwarder()
+    body = build_multipart_body({"transcription": "no token set", "recordedAt": "1700000000500"})
+    headers = {"Content-Type": f"multipart/form-data; boundary={BOUNDARY}", "Authorization": "Bearer "}
+    client = await make_client(make_config(), fwd, clock=lambda: 1700000300.0)
+    try:
+        resp = await client.post("/", data=body, headers=headers)
+        assert resp.status == 403
+        assert fwd.calls == []
     finally:
         await client.close()
 
@@ -923,6 +1043,20 @@ def test_load_config_missing_file_uses_env(tmp_path, monkeypatch) -> None:
     assert cfg.route_secret == "env_route"
     assert cfg.hermes_url == "http://env:1/hook"
     assert cfg.signing_enabled is False
+
+
+def test_load_config_max_future_skew(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("INDEX01_CONFIG", str(tmp_path / "does_not_exist.yaml"))
+    monkeypatch.setenv("INDEX01_ROUTE_SECRET", "env_route")
+    monkeypatch.setenv("INDEX01_HERMES_URL", "http://env:1/hook")
+    monkeypatch.setenv("INDEX01_ALLOW_UNSIGNED", "1")
+    monkeypatch.delenv("INDEX01_MAX_FUTURE_SKEW", raising=False)
+    assert load_config().max_future_skew == 60
+    monkeypatch.setenv("INDEX01_MAX_FUTURE_SKEW", "15")
+    assert load_config().max_future_skew == 15
+    monkeypatch.setenv("INDEX01_MAX_FUTURE_SKEW", "-1")
+    with pytest.raises(ValueError, match="max_future_skew"):
+        load_config()
 
 
 def test_load_config_missing_signing_secret_raises(tmp_path, monkeypatch) -> None:

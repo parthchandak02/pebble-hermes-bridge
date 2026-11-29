@@ -124,6 +124,7 @@ class Config:
     listen_port: int = 8645
     max_body_size: int = 5 * 1024 * 1024     # inbound multipart cap (5 MB)
     max_timestamp_age: int = 300             # seconds an X-Index-Timestamp may be old
+    max_future_skew: int = 60                # seconds an X-Index-Timestamp may be ahead (phone drift)
     log_level: str = "INFO"
     request_timeout: float = 20.0            # outbound Hermes request timeout
     # Instant "🪨 received" ack in the target WhatsApp group (via local Baileys bridge).
@@ -163,6 +164,7 @@ def load_config() -> Config:
         INDEX01_LISTEN_HOST       bind host
         INDEX01_LISTEN_PORT       bind port
         INDEX01_MAX_BODY          max inbound multipart body bytes
+        INDEX01_MAX_FUTURE_SKEW   seconds a signed timestamp may be ahead of now (default 60)
         INDEX01_LOG_LEVEL         INFO / DEBUG / WARNING / ERROR
     """
     data, path = _yaml_loader()
@@ -188,6 +190,11 @@ def load_config() -> Config:
         env.get("INDEX01_MAX_BODY", _get("pebble", "max_body_size", default=5 * 1024 * 1024))
     )
     age = int(_get("pebble", "max_timestamp_age", default=300))
+    future_skew = int(
+        env.get("INDEX01_MAX_FUTURE_SKEW", _get("pebble", "max_future_skew", default=60))
+    )
+    if future_skew < 0:
+        raise ValueError("max_future_skew must be >= 0")
     log_level = env.get("INDEX01_LOG_LEVEL", _get("log_level", default="INFO"))
     ack_chat = env.get("INDEX01_ACK_CHAT_ID", _get("whatsapp", "ack_chat_id"))
     ack_port = int(_get("whatsapp", "ack_bridge_port", default=3000))
@@ -224,6 +231,7 @@ def load_config() -> Config:
         listen_port=port,
         max_body_size=max_body,
         max_timestamp_age=age,
+        max_future_skew=future_skew,
         log_level=log_level,
         ack_chat_id=(str(ack_chat).strip() or None) if ack_chat else None,
         ack_bridge_port=ack_port,
@@ -600,9 +608,15 @@ async def dispatch(request: web.Request, ctx: _Ctx) -> web.Response:
         is_test = test_header or fields.get("test", "").strip().lower() == "true"
 
         def _bearer_ok() -> bool:
-            expected = f"Bearer {cfg.bearer_token}" if cfg.bearer_token else None
-            provided = request.headers.get("Authorization", "").strip()
-            return bool(expected) and hmac.compare_digest(expected, provided)
+            # RFC 7235: the auth scheme is case-insensitive and separated from the
+            # token by whitespace. Always run compare_digest so a wrong scheme or
+            # missing header takes the same path as a wrong token.
+            expected = (cfg.bearer_token or "").encode("utf-8")
+            parts = request.headers.get("Authorization", "").strip().split(None, 1)
+            scheme_ok = len(parts) == 2 and parts[0].lower() == "bearer"
+            provided = parts[1].strip().encode("utf-8") if scheme_ok else b""
+            match = hmac.compare_digest(expected, provided)
+            return bool(cfg.bearer_token) and scheme_ok and match
 
         if signature or ts_header:
             # Signed mode: the HMAC binds the RAW header values, so verify before
@@ -614,10 +628,11 @@ async def dispatch(request: web.Request, ctx: _Ctx) -> web.Response:
                     raise Forbidden("missing X-Index-Signature")
                 ts_seconds = int(ts_header)
                 now = int(ctx.clock())
-                if ts_seconds > now:
+                if ts_seconds - now > cfg.max_future_skew:
                     raise Forbidden(
                         "X-Index-Timestamp is in the future",
                         skew=ts_seconds - now,
+                        max_skew=cfg.max_future_skew,
                     )
                 if now - ts_seconds > cfg.max_timestamp_age:
                     raise Forbidden(
