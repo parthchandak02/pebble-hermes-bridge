@@ -13,3 +13,4 @@ index01_adapter.egg-info/
 routing.yaml
 taskbox.secrets.env
 data/
+*.bak
